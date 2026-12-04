@@ -13,6 +13,12 @@ import android.widget.TextView
 
 /** Recycles small text blocks instead of laying out an entire Word document at once. */
 class WordZoomView(context: Context, text: String, state: Bundle?) : ListView(context) {
+    private var darkMode = false
+    fun setDarkMode(enabled: Boolean) {
+        darkMode = enabled
+        setBackgroundColor(if (enabled) Color.rgb(18, 20, 24) else Color.WHITE)
+        textAdapter.notifyDataSetChanged()
+    }
     private val blocks = WordText.splitBlocks(text)
     private var zoom = state?.getFloat("zoom", 1f)?.coerceIn(0.75f, 3f) ?: 1f
     private var anchor = 0
@@ -25,11 +31,11 @@ class WordZoomView(context: Context, text: String, state: Bundle?) : ListView(co
         override fun getItemId(position: Int) = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val row = convertView as? TextView ?: TextView(context).apply {
-                setTextColor(Color.rgb(35, 39, 45))
                 setLineSpacing(0f, 1.2f)
                 val padding = (16 * resources.displayMetrics.density).toInt()
                 setPadding(padding, padding / 2, padding, padding / 2)
             }
+            row.setTextColor(if (darkMode) Color.rgb(232, 235, 241) else Color.rgb(35, 39, 45))
             row.text = blocks[position]
             row.textSize = 18f * zoom
             return row

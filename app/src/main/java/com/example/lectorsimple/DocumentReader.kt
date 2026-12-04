@@ -14,9 +14,12 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.util.zip.ZipFile
 
 data class LocalDocument(val file: File, val name: String, val kind: DocumentKind)
+data class EpubChapter(val title: String, val text: String)
 
 /** Runs on the reader's single worker. Files are private and never sent to a server. */
 object DocumentReader {
@@ -67,8 +70,8 @@ object DocumentReader {
             }
             val header = ByteArray(1024)
             val count = file.inputStream().use { it.read(header) }.coerceAtLeast(0)
-            val kind = identify(header.copyOf(count))
-            if (kind != DocumentKind.PDF && file.length() > MAX_WORD_BYTES) {
+            val kind = identify(file, header.copyOf(count))
+            if ((kind == DocumentKind.DOC || kind == DocumentKind.DOCX) && file.length() > MAX_WORD_BYTES) {
                 throw ReadingException("El archivo Word supera el límite de 12 MB.")
             }
             return LocalDocument(file, name, kind)
@@ -80,11 +83,160 @@ object DocumentReader {
 
     fun identify(header: ByteArray): DocumentKind = DocumentSignature.identify(header)
 
+    private fun identify(file: File, header: ByteArray): DocumentKind {
+        val kind = identify(header)
+        if (kind != DocumentKind.DOCX) return kind
+        val epub = try {
+            ZipFile(file).use { zip ->
+                val mime = zip.getEntry("mimetype")?.let { entry ->
+                    if (entry.size > 128) null else zip.getInputStream(entry).use { input ->
+                        val sample = ByteArray(129)
+                        val count = input.read(sample).coerceAtLeast(0)
+                        if (count > 128) null else sample.copyOf(count).toString(Charsets.US_ASCII).trim()
+                    }
+                }
+                mime == "application/epub+zip" || zip.getEntry("META-INF/container.xml") != null
+            }
+        } catch (_: Exception) { false }
+        return if (epub) DocumentKind.EPUB else kind
+    }
+
     fun readWord(document: LocalDocument): String = when (document.kind) {
         DocumentKind.DOCX -> readDocx(document.file)
         DocumentKind.DOC -> readDoc(document.file)
+        DocumentKind.EPUB -> throw ReadingException("El archivo es EPUB, no Word.")
         else -> throw ReadingException("El archivo no es un documento Word.")
     }.ifBlank { "Este documento no contiene texto legible." }
+
+    fun readEpub(file: File): String = readEpubChapters(file).joinToString("\n\n") { it.text }
+
+    fun readEpubChapters(file: File): List<EpubChapter> = ZipFile(file).use { zip ->
+        val container = zip.getEntry("META-INF/container.xml")
+            ?: throw ReadingException("El EPUB no contiene META-INF/container.xml.")
+        val packagePath = zip.getInputStream(container).use { input ->
+            val parser = epubXmlParser(input)
+            var found: String? = null
+            while (found == null && parser.next() != XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType == XmlPullParser.DOCDECL) throw ReadingException("El EPUB contiene XML no compatible.")
+                if (parser.eventType == XmlPullParser.START_TAG && parser.name == "rootfile") {
+                    found = parser.getAttributeValue(null, "full-path")
+                }
+            }
+            found
+        } ?: throw ReadingException("El EPUB no indica su archivo de contenido.")
+
+        val packageEntry = zip.getEntry(normalizeEpubPath(packagePath))
+            ?: throw ReadingException("No se encontró el paquete OPF del EPUB.")
+        val packageDirectory = packageEntry.name.substringBeforeLast('/', "")
+        val manifest = LinkedHashMap<String, Pair<String, String>>()
+        val spine = mutableListOf<String>()
+        zip.getInputStream(packageEntry).use { input ->
+            val parser = epubXmlParser(input)
+            while (parser.next() != XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType == XmlPullParser.DOCDECL) throw ReadingException("El EPUB contiene XML no compatible.")
+                if (parser.eventType != XmlPullParser.START_TAG) continue
+                when (parser.name) {
+                    "item" -> {
+                        val id = parser.getAttributeValue(null, "id")
+                        val href = parser.getAttributeValue(null, "href")
+                        val mediaType = parser.getAttributeValue(null, "media-type")
+                        if (!id.isNullOrBlank() && !href.isNullOrBlank() && !mediaType.isNullOrBlank()) {
+                            manifest[id] = href to mediaType
+                        }
+                    }
+                    "itemref" -> parser.getAttributeValue(null, "idref")?.let(spine::add)
+                }
+            }
+        }
+        if (spine.isEmpty()) throw ReadingException("El EPUB no contiene capítulos en su orden de lectura.")
+
+        val result = mutableListOf<EpubChapter>()
+        var totalChars = 0
+        for (id in spine) {
+            checkCancelled()
+            val item = manifest[id] ?: continue
+            if (item.second != "application/xhtml+xml" && item.second != "text/html") continue
+            val chapterPath = normalizeEpubPath(listOf(packageDirectory, item.first).filter { it.isNotEmpty() }.joinToString("/"))
+            val chapter = zip.getEntry(chapterPath) ?: continue
+            val fallbackTitle = chapter.name.substringAfterLast('/').substringBeforeLast('.')
+                .replace('_', ' ').replace('-', ' ').ifBlank { "Capítulo ${result.size + 1}" }
+            val parsed = zip.getInputStream(chapter).use { readEpubChapter(it, fallbackTitle) }
+            if (parsed.text.isNotBlank()) {
+                result += parsed
+                totalChars += parsed.text.length
+                if (totalChars > MAX_TEXT) throw ReadingException("El texto extraído del EPUB es demasiado grande.")
+            }
+        }
+        result.also { if (it.isEmpty()) throw ReadingException("No se encontró texto legible en los capítulos del EPUB.") }
+    }
+
+    private fun epubXmlParser(input: InputStream): XmlPullParser = Xml.newPullParser().apply {
+        setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+        setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        setInput(LimitedInputStream(input, MAX_XML_BYTES), null)
+    }
+
+    private fun readEpubChapter(input: InputStream, fallbackTitle: String): EpubChapter {
+        val parser = epubXmlParser(input)
+        val result = StringBuilder()
+        val titleText = StringBuilder()
+        var titleDepth = -1
+        var titleTag = ""
+        var titleDone = false
+        var skipDepth = 0
+        val blockTags = setOf("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "tr")
+        while (parser.next() != XmlPullParser.END_DOCUMENT) {
+            checkCancelled()
+            when (parser.eventType) {
+                XmlPullParser.DOCDECL -> throw ReadingException("El EPUB contiene XML no compatible.")
+                XmlPullParser.START_TAG -> {
+                    val tag = parser.name.lowercase()
+                    if (skipDepth > 0) { skipDepth++; continue }
+                    if (!titleDone && titleDepth < 0 && (tag == "title" || tag in setOf("h1", "h2", "h3", "h4", "h5", "h6"))) {
+                        titleDepth = parser.depth
+                        titleTag = tag
+                    }
+                    if (tag in setOf("script", "style", "svg", "nav", "math")) { skipDepth = 1; continue }
+                    if (tag in blockTags || tag == "br") appendLineBreak(result)
+                    if ((tag == "td" || tag == "th") && result.isNotEmpty() && result.last() != '\n' && result.last() != '\t') result.append('\t')
+                }
+                XmlPullParser.TEXT, XmlPullParser.CDSECT -> if (skipDepth == 0) {
+                    if (titleTag != "title" || parser.depth != titleDepth) result.append(parser.text)
+                    if (titleDepth >= 0) titleText.append(parser.text)
+                }
+                XmlPullParser.END_TAG -> {
+                    if (skipDepth > 0) { skipDepth--; continue }
+                    if (titleDepth == parser.depth) { titleDepth = -1; titleDone = true; titleTag = "" }
+                    if (parser.name.lowercase() in blockTags) appendLineBreak(result)
+                }
+            }
+            if (result.length > MAX_TEXT) throw ReadingException("El texto extraído del EPUB es demasiado grande.")
+        }
+        val text = result.toString()
+            .replace(Regex("[ \\t]+\\n"), "\n")
+            .replace(Regex("\\n[ \\t]+"), "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+        return EpubChapter(titleText.toString().replace(Regex("\\s+"), " ").trim().ifBlank { fallbackTitle }, text)
+    }
+
+    private fun appendLineBreak(text: StringBuilder) {
+        if (text.isNotEmpty() && text.last() != '\n') text.append('\n')
+    }
+
+    private fun normalizeEpubPath(path: String): String {
+        val clean = path.substringBefore('#').substringBefore('?')
+        val decoded = try { URLDecoder.decode(clean.replace("+", "%2B"), StandardCharsets.UTF_8.name()) } catch (_: Exception) { clean }
+        val parts = ArrayDeque<String>()
+        decoded.replace('\\', '/').split('/').forEach { part ->
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                else -> parts.addLast(part)
+            }
+        }
+        return parts.joinToString("/")
+    }
 
     private fun readDocx(file: File): String = ZipFile(file).use { zip ->
         val entry = zip.getEntry("word/document.xml")

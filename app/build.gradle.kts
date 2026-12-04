@@ -34,6 +34,10 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
     kotlinOptions { jvmTarget = "17" }
+    // Licensed fonts kept out of git: private-fonts/unpack/user/fonts/** is merged into the APK assets.
+    sourceSets {
+        getByName("main") { assets.srcDir(rootProject.file("private-fonts")) }
+    }
     packaging {
         jniLibs {
             useLegacyPackaging = true

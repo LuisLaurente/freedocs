@@ -51,13 +51,18 @@ object LibreOfficeEngine {
         ensureInitialized(activity)
         checkCancelled()
 
-        val compatibleSource = DocxFontCompatibility.prepare(sourceWordFile, activity.cacheDir)
+        val compatibleSource = DocxFontCompatibility.prepare(sourceWordFile, activity.cacheDir, installedFamilies(activity))
         try {
             convertPreparedWordToPdf(compatibleSource ?: sourceWordFile, outputPdfFile)
         } finally {
             compatibleSource?.delete()
         }
     }
+
+    /** Real (licensed) font families bundled in private builds; empty in public builds. */
+    private fun installedFamilies(activity: Activity): Set<String> =
+        File(activity.applicationInfo.dataDir, "user/fonts/families.txt").takeIf { it.isFile }
+            ?.readLines()?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
 
     private fun convertPreparedWordToPdf(sourceWordFile: File, outputPdfFile: File) {
 

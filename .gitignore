@@ -9,3 +9,6 @@ local.properties
 *.iml
 *.log
 .DS_Store
+
+# Fuentes con licencia propia (solo para compilar el APK personal; no se publican)
+private-fonts/

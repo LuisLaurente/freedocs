@@ -28,12 +28,17 @@ internal object DocxFontCompatibility {
         "calibri" to "Carlito", "calibri light" to "Carlito", "aptos" to "Carlito", "aptos narrow" to "Carlito", "aptos display" to "Carlito",
         "cambria" to "Caladea", "cambria math" to "Caladea", "georgia" to "Caladea",
         "arial" to "Liberation Sans", "helvetica" to "Liberation Sans", "segoe ui" to "Liberation Sans", "tahoma" to "Liberation Sans", "verdana" to "Liberation Sans",
-        "times new roman" to "Gentium Book Basic", "times" to "Gentium Book Basic",
+        "times new roman" to "Liberation Serif", "times" to "Liberation Serif", "arial narrow" to "Liberation Sans Narrow",
         "courier new" to "Liberation Mono", "courier" to "Liberation Mono", "consolas" to "Liberation Mono"
     )
 
     /** Returns null when no compatibility copy is required (including binary DOC). */
-    fun prepare(source: File, cacheDir: File): File? {
+    fun prepare(source: File, cacheDir: File, installedFamilies: Set<String> = emptySet()): File? {
+        // Families whose real font is bundled are never rewritten to a substitute.
+        fun substitute(name: String): String? {
+            val key = name.trim().lowercase()
+            return if (key in installedFamilies) null else officeFonts[key] ?: null
+        }
         val signature = source.inputStream().use { it.readNBytesCompat(4) }
         if (!signature.contentEquals(byteArrayOf(0x50, 0x4b, 0x03, 0x04))) return null
         ZipFile(source).use { zip ->
@@ -46,10 +51,10 @@ internal object DocxFontCompatibility {
                     val namespace = font.namespaceURI
                     if (!isWordNamespace(namespace)) continue
                     val name = font.getAttributeNS(namespace, "name").trim()
-                    val mapped = officeFonts[name.lowercase()]
+                    val mapped = substitute(name)
                     val alternative = font.getElementsByTagNameNS(namespace, "altName").item(0) as? Element
                     val altName = alternative?.getAttributeNS(namespace, "val")?.trim().orEmpty()
-                    val mappedAlt = officeFonts[altName.lowercase()]
+                    val mappedAlt = substitute(altName)
                     val target = mapped ?: mappedAlt
                     if (target != null) {
                         if (name.isNotEmpty()) aliases[name.lowercase()] = target
@@ -82,7 +87,7 @@ internal object DocxFontCompatibility {
                                     if (!isWordNamespace(namespace)) continue
                                     for (attribute in arrayOf("ascii", "hAnsi", "eastAsia", "cs")) {
                                         val node = run.getAttributeNodeNS(namespace, attribute) ?: continue
-                                        val replacement = officeFonts[node.value.trim().lowercase()] ?: aliases[node.value.trim().lowercase()] ?: continue
+                                        val replacement = substitute(node.value) ?: aliases[node.value.trim().lowercase()]?.takeIf { node.value.trim().lowercase() !in installedFamilies } ?: continue
                                         node.value = replacement
                                         modified = true
                                     }
@@ -92,7 +97,7 @@ internal object DocxFontCompatibility {
                                     for (index in 0 until nodes.length) {
                                         val node = nodes.item(index) as? Element ?: continue
                                         val attr = node.getAttributeNode("typeface") ?: continue
-                                        val replacement = officeFonts[attr.value.trim().lowercase()] ?: aliases[attr.value.trim().lowercase()] ?: continue
+                                        val replacement = substitute(attr.value) ?: aliases[attr.value.trim().lowercase()]?.takeIf { attr.value.trim().lowercase() !in installedFamilies } ?: continue
                                         attr.value = replacement; modified = true
                                     }
                                 }

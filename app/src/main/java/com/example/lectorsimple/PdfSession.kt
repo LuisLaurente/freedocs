@@ -4,14 +4,16 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import java.io.Closeable
 import java.io.File
 import kotlin.math.ceil
 
 internal const val PDF_TILE_SIZE = 512
-data class PdfTileKey(val level: Int, val column: Int, val row: Int, val viewWidth: Int)
-data class PdfViewport(val page: Int, val scale: Float, val tiles: List<PdfTileKey>, val preview: Boolean)
+data class PdfTileKey(val page: Int, val level: Int, val column: Int, val row: Int, val viewWidth: Int)
+data class PdfPageRequest(val page: Int, val scale: Float, val tiles: List<PdfTileKey>, val preview: Boolean)
+data class PdfViewport(val requests: List<PdfPageRequest>)
 data class PdfFrame(val page: Int, val key: PdfTileKey?, val bitmap: Bitmap, val bounds: android.graphics.RectF)
 
 /** All access is serialized by MainActivity's worker, including close. */
@@ -34,9 +36,41 @@ class PdfSession(internal val file: File) : Closeable {
         }
     }
 
+    fun pageSizes(): List<Pair<Int, Int>> = (0 until renderer.pageCount).map { DocumentReader.checkCancelled(); pageSize(it) }
+
     fun pageSize(index: Int): Pair<Int, Int> = renderer.openPage(index).use { it.width to it.height }
 
+    /** Extracts PDF text on API 35+, preserving the page and reading order returned by Android. */
+    fun extractText(): String {
+        if (Build.VERSION.SDK_INT < 35) throw ReadingException("La vista móvil de PDF requiere Android 15 (API 35) o superior.")
+        val result = StringBuilder()
+        for (index in 0 until renderer.pageCount) {
+            DocumentReader.checkCancelled()
+            renderer.openPage(index).use { page ->
+                for (content in page.textContents) {
+                    DocumentReader.checkCancelled()
+                    val text = content.text
+                    if (text.isNotBlank()) {
+                        if (result.isNotEmpty() && result.last() != '\n' && !text.first().isWhitespace()) result.append(' ')
+                        result.append(text)
+                        if (result.last() != '\n') result.append('\n')
+                        if (result.length > DocumentReader.MAX_TEXT) throw ReadingException("El texto extraído del PDF es demasiado grande.")
+                    }
+                }
+            }
+            if (result.isNotEmpty() && result.last() != '\n') result.append('\n')
+            if (result.isNotEmpty() && result.last() != '\n') result.append('\n')
+        }
+        return result.toString().trim().also {
+            if (it.isBlank()) throw ReadingException("Este PDF no contiene texto extraíble. Si es un escaneo, necesita OCR.")
+        }
+    }
+
     fun render(viewport: PdfViewport, deliver: (PdfFrame) -> Unit) {
+        for (request in viewport.requests) renderPage(request, deliver)
+    }
+
+    private fun renderPage(viewport: PdfPageRequest, deliver: (PdfFrame) -> Unit) {
         DocumentReader.checkCancelled()
         renderer.openPage(viewport.page).use { page ->
             if (viewport.preview) {

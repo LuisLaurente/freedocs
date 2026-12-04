@@ -2,7 +2,7 @@ package com.example.lectorsimple
 
 import java.io.InputStream
 
-enum class DocumentKind { PDF, DOCX, DOC }
+enum class DocumentKind { PDF, DOCX, DOC, EPUB }
 class ReadingException(message: String) : Exception(message)
 
 internal object DocumentSignature {
@@ -12,7 +12,7 @@ internal object DocumentSignature {
         if (header.size >= 4 && header[0] == 0x50.toByte() && header[1] == 0x4b.toByte() &&
             header[2] == 3.toByte() && header[3] == 4.toByte()) return DocumentKind.DOCX
         if (header.toString(Charsets.ISO_8859_1).contains("%PDF-")) return DocumentKind.PDF
-        throw ReadingException("Elige un PDF o un archivo Word .docx o .doc.")
+        throw ReadingException("Elige un PDF, un EPUB o un archivo Word .docx o .doc.")
     }
 }
 
